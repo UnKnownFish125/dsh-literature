@@ -11,9 +11,12 @@ export const name = 'dsh-literature'
 export const inject = ['webServer']
 
 const TARGET_HOST = 'localhost'
-const TARGET_PORT = Number(process.env.LITERATUM_SERVER_PORT || 6260)
+// 0.3.0 适配：systemd unit 注入的是 LITERATURE_*；旧名 LITERATUM_* 保留兼容
+const TARGET_PORT = Number(
+  process.env.LITERATURE_SERVER_PORT || process.env.LITERATUM_SERVER_PORT || 6260)
 const PREFIX = '/lit-api'
 const TOKEN_FILES = [
+  process.env.LITERATURE_API_TOKEN_FILE,
   process.env.LITERATUM_API_TOKEN_FILE,
   process.env.DSH_HOME ? `${process.env.DSH_HOME}/.dsh-literature-api-token` : '',
   process.env.HOME ? `${process.env.HOME}/.dsh-literature-api-token` : '',

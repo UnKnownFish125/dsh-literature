@@ -36,8 +36,10 @@
   ],
   "license": "AGPL-3.0-only",
   "peerDependencies": {
-    "@deepseek-ai/dsh-settings": ">=0.1.0-rc.6 <0.2",
     "@deepseek-ai/schemastery": "^3.18.1",
     "@deepseek-ai/cordis": "^4.0.0"
+  },
+  "engines": {
+    "dsh": ">=0.1.7-rc.1"
   }
 }

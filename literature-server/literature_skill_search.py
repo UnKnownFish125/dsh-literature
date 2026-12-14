@@ -429,7 +429,7 @@ def semantic_search(conn, query, *, k=DEFAULT_K, tag=None):
     k = max(1, min(int(k or DEFAULT_K), MAX_K))
     q = " ".join(str(query or "").split())
     if not q:
-        return {"results": [], "reason": "empty query"}
+        return {"results": [], "k": k, "reason": "empty query"}
 
     cands = []
     for vid, sid, slug, title, l0, vec, vis, lc in conn.execute("""
@@ -444,13 +444,13 @@ def semantic_search(conn, query, *, k=DEFAULT_K, tag=None):
         cands.append((vid, sid, slug, title, l0, vec))
 
     if not cands:
-        return {"results": [], "reason": "no embedded model-visible skills"}
+        return {"results": [], "k": k, "reason": "no embedded model-visible skills"}
 
     if tag:
         keep = {r[0] for r in conn.execute("SELECT skill_id FROM skill_tags WHERE tag=?", (tag,))}
         cands = [c for c in cands if c[1] in keep]
         if not cands:
-            return {"results": [], "reason": "no skill matches tag"}
+            return {"results": [], "k": k, "reason": "no skill matches tag"}
 
     qvec = embed_texts([q])[0]
     qv = [float(x) for x in qvec]

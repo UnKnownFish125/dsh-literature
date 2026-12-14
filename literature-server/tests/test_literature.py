@@ -37,12 +37,12 @@ class LiteratumDomainTest(unittest.TestCase):
                                         "year": 1988, "doi": "10.1/123", "tags": ["教育"], "workspace_id": "w1"})
         self.assertEqual("认知负荷理论", d["title"])
         self.assertEqual(["Sweller"], d["authors"])
-        updated = self.store.update_document(d["id"], {"read_status": "reading"})
+        updated = self.store.update_document(d["id"], {"read_status": "reading"}, workspace_id="w1")
         self.assertEqual("reading", updated["read_status"])
-        self.assertEqual("认知负荷理论", self.store.get_document(d["id"])["title"])
-        self.store.soft_delete_document(d["id"])
+        self.assertEqual("认知负荷理论", self.store.get_document(d["id"], workspace_id="w1")["title"])
+        self.store.soft_delete_document(d["id"], workspace_id="w1")
         with self.assertRaises(NotFoundError):
-            self.store.get_document(d["id"])
+            self.store.get_document(d["id"], workspace_id="w1")
 
     def test_evidence_claims_aggregation(self):
         d = self.store.create_document({"title": "工作记忆", "workspace_id": "w1"})
@@ -57,7 +57,8 @@ class LiteratumDomainTest(unittest.TestCase):
     def test_knowledge_graph_and_workspace_isolation(self):
         k1 = self.store.create_knowledge_item({"concept": "认知负荷", "workspace_id": "w1"})["id"]
         k2 = self.store.create_knowledge_item({"concept": "工作记忆", "workspace_id": "w1"})["id"]
-        self.store.update_knowledge_item(k1, {"relations": [{"source": k1, "target": k2, "relation": "影响"}]})
+        self.store.update_knowledge_item(k1, {"relations": [{"source": k1, "target": k2, "relation": "影响"}]},
+                                         workspace_id="w1")
         g = self.store.graph(workspace_id="w1")
         self.assertEqual(2, len(g["nodes"]))
         self.assertEqual(1, len(g["edges"]))
@@ -134,7 +135,7 @@ class LiteratumHttpTest(unittest.TestCase):
         s, r = self.req("GET", "/v1/literature/documents?q=" + urllib.parse.quote("认知") + "&workspace_id=w1")
         self.assertEqual(200, s)
         self.assertEqual(1, len(r["documents"]))
-        s, r = self.req("PATCH", f"/v1/literature/documents/{d1}", {"read_status": "reading"})
+        s, r = self.req("PATCH", f"/v1/literature/documents/{d1}?workspace_id=w1", {"read_status": "reading"})
         self.assertEqual("reading", r["document"]["read_status"])
         # evidence + claims
         s, r = self.req("POST", "/v1/literature/evidence",
@@ -151,7 +152,7 @@ class LiteratumHttpTest(unittest.TestCase):
         k1 = r["knowledge"]["id"]
         s, r = self.req("POST", "/v1/literature/knowledge", {"concept": "工作记忆", "workspace_id": "w1"})
         k2 = r["knowledge"]["id"]
-        s, r = self.req("PATCH", f"/v1/literature/knowledge/{k1}",
+        s, r = self.req("PATCH", f"/v1/literature/knowledge/{k1}?workspace_id=w1",
                         {"relations": [{"source": k1, "target": k2, "relation": "影响"}]})
         self.assertEqual(200, s)
         s, r = self.req("GET", "/v1/literature/graph?workspace_id=w1")

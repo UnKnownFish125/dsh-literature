@@ -146,25 +146,27 @@ class SkillSchemaTestCase(unittest.TestCase):
 class TestSkillSchema(SkillSchemaTestCase):
     """迁移框架：首次应用、幂等、schema_migrations 记录。"""
 
-    def test_first_install_applies_migration_1(self):
-        self.assertEqual((0, 1, [1]), self.install())
+    def test_first_install_applies_all_migrations(self):
+        versions = sorted(SS.MIGRATIONS)
+        self.assertEqual((0, max(versions), versions), self.install())
 
     def test_second_install_is_idempotent(self):
         self.install()
+        v = max(SS.MIGRATIONS)
         # 重复调用不应再次应用任何版本，也不应重跑 DDL
-        self.assertEqual((1, 1, []), self.install())
+        self.assertEqual((v, v, []), self.install())
 
     def test_many_repeats_stay_idempotent(self):
         self.install()
         for _ in range(3):
             self.assertEqual([], self.install()[2])
-        self.assertEqual(1, self.count("SELECT COUNT(*) FROM schema_migrations"))
+        self.assertEqual(len(SS.MIGRATIONS), self.count("SELECT COUNT(*) FROM schema_migrations"))
 
     def test_schema_migrations_row_is_recorded(self):
         self.install(note="unit-test")
         rows = list(self.conn.execute(
-            "SELECT version, applied_at, checksum, note FROM schema_migrations"))
-        self.assertEqual(1, len(rows))
+            "SELECT version, applied_at, checksum, note FROM schema_migrations ORDER BY version"))
+        self.assertEqual(len(SS.MIGRATIONS), len(rows))
         version, applied_at, checksum, note = rows[0]
         self.assertEqual(1, version)
         self.assertIsInstance(applied_at, float)
@@ -198,14 +200,15 @@ class TestSkillSchema(SkillSchemaTestCase):
 
     def test_migration_registry_matches_schema_version(self):
         self.assertEqual(SS.SCHEMA_VERSION, max(SS.MIGRATIONS))
-        self.assertEqual(1, SS.SCHEMA_VERSION)
+        self.assertEqual(3, SS.SCHEMA_VERSION)   # 1:初始 2:L0/L1 3:搜索索引
 
     def test_ensure_skill_schema_operates_on_given_file(self):
         # 便捷入口作用于显式传入的文件路径（仍为临时库）
         path = os.path.join(self.tmpdir, "other.db")
-        self.assertEqual((0, 1, [1]), SS.ensure_skill_schema(path, note="file"))
+        v = max(SS.MIGRATIONS)
+        self.assertEqual((0, v, sorted(SS.MIGRATIONS)), SS.ensure_skill_schema(path, note="file"))
         self.assertTrue(os.path.exists(path))
-        self.assertEqual((1, 1, []), SS.ensure_skill_schema(path, note="file"))
+        self.assertEqual((v, v, []), SS.ensure_skill_schema(path, note="file"))
 
 
 class TestSkillConstraints(SkillSchemaTestCase):

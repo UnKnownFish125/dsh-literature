@@ -32,7 +32,21 @@ PROD_DB = os.environ.get("LITERATURE_DB") or os.path.join(_DATA_DIR, "literature
 FROZEN = "/tmp/p28/verified_labels.json"
 ASSERTIONS = "/tmp/p30/assertions_v2.json"
 AUDIT = "/tmp/p28/assertion_condition_audit.json"
-PAIRS = "/tmp/p28/chain_pairs.json"
+# 演进对：优先读持久数据目录；/tmp 只是历史遗留位置（会被系统清理）
+PAIRS_CANDIDATES = (
+    os.path.join(_DATA_DIR, "chain_pairs.json"),
+    "/tmp/p28/chain_pairs.json",
+)
+
+
+def _pairs_path():
+    for path in PAIRS_CANDIDATES:
+        if os.path.exists(path):
+            return path
+    return PAIRS_CANDIDATES[0]
+
+
+PAIRS = _pairs_path()
 
 ACCEPTED = ("supports", "refutes", "qualifies")
 _CACHE = {"at": 0, "data": None, "props": None}
@@ -40,12 +54,33 @@ _TTL = 5.0
 
 
 # ---------------------------------------------------------------- 元数据
+def _meta_from_db():
+    """/tmp 被清理后的回退：命题元数据在 lit_propositions 表里（迁移时已落库）。"""
+    meta = {}
+    try:
+        c = sqlite3.connect("file:%s?mode=ro" % PROD_DB, uri=True)
+        rows = c.execute(
+            "SELECT prop_key, canonical, branch, polarity, judge_mode FROM lit_propositions"
+        ).fetchall()
+        for pk, canonical, branch, polarity, judge_mode in rows:
+            meta[pk] = {
+                "canonical": canonical or "",
+                "branch": branch or "?",
+                "polarity": polarity,
+                "judge_mode": judge_mode or "conditional",
+            }
+    except Exception:
+        pass
+    return meta
+
+
 def _load_assertion_meta():
     meta = {}
     try:
         d = json.load(open(ASSERTIONS, encoding="utf-8"))
     except Exception:
-        return meta
+        # 冻结文件没了（/tmp 被清）→ 直接读 DB
+        return _meta_from_db()
     for a in (d.get("preserved_assertions") or []) + (d.get("assertions") or []):
         aid = a.get("id")
         if isinstance(aid, int):
@@ -378,7 +413,7 @@ def _build(workspace_id=""):
     chains = []
     used = set()
     try:
-        pairs = (json.load(open(PAIRS, encoding="utf-8")) or {}).get("chains") or []
+        pairs = (json.load(open(_pairs_path(), encoding="utf-8")) or {}).get("chains") or []
     except Exception:
         pairs = []
     for pair in pairs:

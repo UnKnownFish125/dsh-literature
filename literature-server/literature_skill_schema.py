@@ -262,6 +262,7 @@ _MIGRATION_3 = [
 
 MIGRATIONS[2] = _MIGRATION_2
 MIGRATIONS[3] = _MIGRATION_3
+SCHEMA_VERSION = 3
 
 
 def _applied_versions(conn):

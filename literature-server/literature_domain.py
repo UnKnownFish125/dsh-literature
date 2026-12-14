@@ -13,17 +13,107 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import time
 import urllib.parse
 import urllib.request
 import uuid
 
+try:  # 同目录模块（P2：关系受控词表 + 边元数据归一，见 RELATION_VOCAB.md）
+    import literature_relation_vocab as relation_vocab
+except ImportError:  # 同目录不在 sys.path 时兜底（沿用 literature_relations.py 的做法）
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import literature_relation_vocab as relation_vocab
+
 LIBRARY_SCHEMA_VERSION = 1
+
+# P23：**库列表的事实源是数据库的 `libraries` 表**（热载，见 LiteratumStore.library_catalog）。
+# 下面这份种子清单只用于两件事：
+#   ① 新建库（install_schema）时播种；② 老库（还没有 libraries 表）的兜底清单。
+# display_name/color 沿用插件当前在用的值（含 CSS 主题 token）⇒ render-p4 切到 /libraries 接口后视觉零变化。
+# 语义分级（未动）：bias 特殊（全局豁免 / 不可归档 / code 不可删改），其余均为普通可写库、彼此同级。
+BIAS_LIBRARY = "bias"
+LIBRARY_SEED = (
+    {"code": "bias", "display_name": "bias 约束",
+     "color": "var(--dsw-alias-state-warn-primary)", "sort_order": 10},
+    {"code": "core", "display_name": "core 核心",
+     "color": "var(--dsw-alias-brand-primary)", "sort_order": 20},
+    {"code": "eco", "display_name": "eco 生态",
+     "color": "var(--dsw-alias-state-success-primary)", "sort_order": 30},
+    {"code": "project", "display_name": "project 项目",
+     "color": "var(--dsw-alias-state-business-primary)", "sort_order": 40},
+    {"code": "runtime", "display_name": "runtime 运行",
+     "color": "var(--dsw-alias-state-error-primary)", "sort_order": 50},
+    {"code": "matsci", "display_name": "材料科学基础通用", "color": "#0e8f84", "sort_order": 60},
+    {"code": "maxphase", "display_name": "MAX相金属反应", "color": "#cc3fb0", "sort_order": 70},
+)
+# 兼容旧引用：仅作「无 libraries 表」时的兜底，运行期一律以 DB 为准（不再靠 import 时常量）
+VALID_LIBRARIES = tuple(item["code"] for item in LIBRARY_SEED)
+
+# 库码格式（库内存英文码，避免 URL/参数/SQL 里的中文编码坑）
+LIBRARY_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 
 VALID_TYPES = ("paper", "book", "report", "web")
 VALID_STANCES = ("supporting", "contradicting", "contextual")
 READ_STATUSES = ("unread", "reading", "intensive", "read")
 LIFECYCLE_STATUSES = ("active", "archived")
+
+# ── P5：claim 归一化（写死规则，必须与 literature_evidence_edges.norm_claim 完全一致）──
+# 去首尾空白 → 把所有连续空白（含换行/制表）折叠成单个空格 → 整体转小写。
+# **标点不处理**、**不做模糊/相似度匹配**（避免把不同主张合并成一条）。
+# 与 job 侧的一致性由 tests/test_p5_link_evidence_multilink.py 的抽样比对守住。
+_WS_RE = re.compile(r"\s+")
+
+
+def norm_claim(text):
+    """claim 归一化：`strip` → 折叠空白 → 小写。与 literature_evidence_edges.norm_claim 同规则。"""
+    return _WS_RE.sub(" ", (text or "").strip()).lower()
+
+
+def _auto_extract_full_text(conn, doc_id, attachment_name, attach_dir=""):
+    """P17：附件落地后自动抽取正文，补 `documents.full_text`（只在为空时补）。
+
+    * 复用 `literature_pdf_text`（pdftotext）——**单一实现来源**，与 CLI 同一函数。
+    * 有界参数（页数/字符/超时）避免拖长 PATCH 请求。
+    * **任何失败都只往 stderr 记一行提示，绝不抛异常、绝不改其它字段**（向后兼容；
+      nightly 的入口条件是 `full_text != ''`，抽不出来就把原因留在服务日志里）。
+    返回写入的字符数；未写入（已有正文/抽不动/无能力）返回 None。
+    """
+    try:
+        import literature_pdf_text as PDFTEXT
+    except ImportError:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        try:
+            import literature_pdf_text as PDFTEXT
+        except Exception as exc:  # noqa: BLE001
+            print("[literature] 附件正文抽取不可用（%s）；full_text 留空，"
+                  "可跑 literature_pdf_text.py --write 补" % exc, file=sys.stderr)
+            return None
+    try:
+        res = PDFTEXT.extract_attachment_text(
+            attachment_name, attach_dir=attach_dir or PDFTEXT.attachments_dir(PDFTEXT.DB_PATH),
+            max_pages=PDFTEXT.ATTACH_HOOK_MAX_PAGES, max_chars=PDFTEXT.ATTACH_HOOK_MAX_CHARS,
+            timeout=PDFTEXT.ATTACH_HOOK_TIMEOUT)
+        if not res.get("ok"):
+            print("[literature] 附件 %s 正文抽取失败：%s（full_text 留空）"
+                  % (attachment_name, res.get("error")), file=sys.stderr)
+            return None
+        text = res.get("text") or ""
+        if len(text) < PDFTEXT.MIN_USEFUL_CHARS:
+            print("[literature] 附件 %s 疑似扫描版/无文字层（仅 %d 字符），full_text 留空"
+                  % (attachment_name, len(text)), file=sys.stderr)
+            return None
+        cur = conn.execute(
+            "UPDATE documents SET full_text=?, updated_at=? WHERE id=? AND deleted_at IS NULL"
+            " AND (full_text IS NULL OR full_text='')", (text, _now(), int(doc_id)))
+        if cur.rowcount:
+            print("[literature] 附件 %s 已自动抽取正文 %d 字符 → documents#%s.full_text"
+                  % (attachment_name, len(text), doc_id), file=sys.stderr)
+            return len(text)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        print("[literature] 附件正文抽取异常（已忽略，不影响本次写入）：%r" % (exc,), file=sys.stderr)
+        return None
 
 
 class DomainError(Exception):
@@ -41,6 +131,19 @@ class ConflictError(DomainError):
 class PermissionDenied(DomainError):
     pass
 
+
+
+def _require_ws(workspace_id, what="operation"):
+    """空 workspace 一律拒绝 —— 隔离的 fail-closed 闸。
+
+    历史坑：`if workspace_id:` 让空串等于「不加过滤」，等于任何人都能读全库。
+    修法是**不接受空值**，而不是「空值当成全部」。
+    """
+    ws = str(workspace_id or "").strip()
+    if not ws:
+        raise DomainError(
+            "workspace_id is required for %s（空值会绕过工作区隔离，已被拒绝）" % what)
+    return ws
 
 def _now():
     return time.time()
@@ -127,6 +230,10 @@ CREATE TABLE IF NOT EXISTS knowledge_items (
   rating REAL DEFAULT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_knowledge_ws ON knowledge_items(workspace_id, deleted_at);
+-- 工作区派多主题库：列表/计数按 (workspace, library, archived) 过滤，单列索引会退化成扫整个 workspace
+CREATE INDEX IF NOT EXISTS idx_knowledge_ws_lib_arch ON knowledge_items(workspace_id, library, archived, deleted_at);
+-- bias 是全局共享库（豁免 workspace 过滤），单独给覆盖索引
+CREATE INDEX IF NOT EXISTS idx_knowledge_lib_arch ON knowledge_items(library, archived, deleted_at);
 CREATE INDEX IF NOT EXISTS idx_knowledge_parent ON knowledge_items(parent_id);
 CREATE INDEX IF NOT EXISTS idx_knowledge_cat ON knowledge_items(category_id);
 
@@ -145,15 +252,34 @@ CREATE TABLE IF NOT EXISTS categories (
 CREATE INDEX IF NOT EXISTS idx_cat_ws ON categories(workspace_id, deleted_at);
 CREATE INDEX IF NOT EXISTS idx_cat_parent ON categories(parent_id);
 
+-- P23：库列表事实源（热载）。加库 = 往这张表插一行（数据操作），不需要改代码/迁移/重启。
+CREATE TABLE IF NOT EXISTS libraries (
+  code TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL DEFAULT '',
+  color TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at REAL NOT NULL DEFAULT 0
+);
+__LIBRARIES_SEED_SQL__
+
+-- bias 是全局行为约束库：允许改显示名/配色，但不允许从库列表里删掉或改码
+-- （删掉 bias 行会让存量 bias 知识无法再写入/更新——这是 P23 新增数据面后必须堵的口子）
+CREATE TRIGGER IF NOT EXISTS libraries_bias_delete_guard
+BEFORE DELETE ON libraries WHEN OLD.code='bias' BEGIN
+  SELECT RAISE(ABORT, 'bias library cannot be removed'); END;
+CREATE TRIGGER IF NOT EXISTS libraries_bias_rename_guard
+BEFORE UPDATE OF code ON libraries WHEN OLD.code='bias' AND NEW.code<>'bias' BEGIN
+  SELECT RAISE(ABORT, 'bias library code cannot be renamed'); END;
+
 CREATE TRIGGER IF NOT EXISTS knowledge_library_check_insert
 BEFORE INSERT ON knowledge_items BEGIN
-  SELECT CASE WHEN NEW.library NOT IN ('bias','core','eco','project','runtime')
+  SELECT CASE WHEN NEW.library NOT IN (SELECT code FROM libraries)
     THEN RAISE(ABORT, 'invalid library') END;
 END;
 
 CREATE TRIGGER IF NOT EXISTS knowledge_library_check_update
 BEFORE UPDATE ON knowledge_items BEGIN
-  SELECT CASE WHEN NEW.library NOT IN ('bias','core','eco','project','runtime')
+  SELECT CASE WHEN NEW.library NOT IN (SELECT code FROM libraries)
     THEN RAISE(ABORT, 'invalid library') END;
   SELECT CASE WHEN NEW.archived=1 AND NEW.library='bias'
     THEN RAISE(ABORT, 'bias library cannot be archived') END;
@@ -166,7 +292,15 @@ CREATE TABLE IF NOT EXISTS knowledge_relations (
   relation TEXT NOT NULL DEFAULT '',
   workspace_id TEXT NOT NULL DEFAULT '',
   deleted_at REAL,
-  updated_at REAL NOT NULL
+  updated_at REAL NOT NULL,
+  -- P0b：边的元数据列（生产库由 migrations/2026-10-02_relation_metadata.py 迁移补齐，
+  -- 此处保证任何新建库/测试库建表即 11 列；未标注的历史边这些列为 NULL）
+  -- provenance 语义：similarity|evidence|extracted|cooccur|manual
+  -- （存量 306 条 FAISS kNN 近邻边 = 'similarity'，confidence 占位 0.5，无向 → directed 0）
+  provenance TEXT,
+  confidence REAL,
+  directed INTEGER,
+  origin_id INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_krel_ws ON knowledge_relations(workspace_id, deleted_at);
 
@@ -220,9 +354,58 @@ CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5(
 );
 """
 
+# P23：把种子清单注入 SCHEMA —— 新建库建表即播种（INSERT OR IGNORE，重复执行安全），
+# 触发器改为 `NOT IN (SELECT code FROM libraries)`，因此**库列表完全由数据决定**。
+SCHEMA = SCHEMA.replace("__LIBRARIES_SEED_SQL__", "\n".join(
+    "INSERT OR IGNORE INTO libraries (code, display_name, color, sort_order, created_at)"
+    " VALUES ('%s','%s','%s',%d,0);" % (item["code"], item["display_name"].replace("'", "''"),
+                                        item["color"].replace("'", "''"), item["sort_order"])
+    for item in LIBRARY_SEED))
+
 
 def install_schema(conn):
     conn.executescript(SCHEMA)
+
+
+def table_columns(conn, table):
+    """表的列名集合（PRAGMA table_info，兼容无 row_factory 的连接）。
+
+    用于「元数据列可能尚未迁移」的渐进式读取/写入：库没迁移时自动降级，不报错。
+    """
+    try:
+        return {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table).fetchall()}
+    except sqlite3.Error:
+        return set()
+
+
+# ── P23：库列表热载缓存（按 DB 文件路径隔离）────────────────────────────────────────
+_LIBRARY_CACHE = {}
+
+
+def _db_signature(db_path):
+    """库文件的「变更指纹」= 主库 + WAL/journal 的 (mtime_ns, size)。
+
+    为什么不用 `PRAGMA data_version`（实测踩过）：它是**每连接**计数器，新连接总是从同一个
+    初值开始 ⇒ 服务端「每次请求开一条新连接」的模型下，两个连接读到的值永远相同，
+    缓存永远不会失效（新加的库读不到）。文件签名对**任何**提交（含别的进程）都立即变化，
+    且本库 journal_mode=delete，主库 mtime 必然更新。
+    """
+    sig = []
+    for suffix in ("", "-wal", "-journal"):
+        try:
+            st = os.stat(db_path + suffix)
+            sig.extend((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.extend((0, 0))
+    return tuple(sig)
+
+
+def invalidate_library_cache(db_path=None):
+    """清空库列表缓存（None = 全清）。本进程写 `libraries` 表之后调用（双保险）。"""
+    if db_path is None:
+        _LIBRARY_CACHE.clear()
+    else:
+        _LIBRARY_CACHE.pop(os.path.abspath(db_path), None)
 
 
 class LiteratumStore:
@@ -305,7 +488,7 @@ class LiteratumStore:
             )
             doc_id = cur.lastrowid
             self._fts_document(conn, doc_id, title, payload.get("authors"), payload.get("journal"), payload.get("tags"))
-        return self.get_document(doc_id)
+        return self.get_document(doc_id, workspace_id=workspace_id)
 
     def _fts_document(self, conn, doc_id, title, authors, journal, tags):
         conn.execute(
@@ -314,24 +497,64 @@ class LiteratumStore:
              str(journal or ""), " ".join(str(t) for t in (tags or []))),
         )
 
+    @staticmethod
+    def _fts5_safe_query(q):
+        """把用户输入转成**绝不触发 FTS5 语法错误**的查询串。
+
+        FTS5 裸查询里 `.`、`-`、`:`、`"`、`*` 等都有语法含义，实测：
+          · `10.1016/j.apsusc.2023.157486` → fts5: syntax error near "."
+          · `MAX-phase` → no such column: phase      （`-` 被当成 NOT / 列限定）
+          · `a:b`       → no such column: a          （`:` 列限定语法）
+        做法：**逐词加双引号**（词内 `"` → `""` 转义），空格串联 —— FTS5 里引号内的内容是字面量，
+        空格仍是隐式 AND，多词检索语义不变；标点全部退化为普通字符。
+        """
+        terms = []
+        for raw in str(q or "").split():
+            term = raw.replace('"', '""')
+            if term:
+                terms.append('"%s"' % term)
+        return " ".join(terms)
+
+    def _search_documents_fts(self, conn, workspace_id, q, include_archived):
+        """FTS5 检索（安全查询串）；任何 FTS5 语法/索引异常都退化为 []，绝不上抛成 500。"""
+        match = self._fts5_safe_query(q)
+        if not match:
+            return []
+        try:
+            return conn.execute(
+                "SELECT d.* FROM documents d JOIN documents_title_fts f ON f.rowid=d.id"
+                " WHERE d.workspace_id=? AND d.deleted_at IS NULL AND documents_title_fts MATCH ?"
+                " AND (? OR d.lifecycle_status='active') ORDER BY d.updated_at DESC LIMIT 200",
+                (workspace_id, match, bool(include_archived)),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []   # 兜底：FTS 查询语法错误 → 交给 LIKE 路径，不 500
+
+    def _search_documents_like(self, conn, workspace_id, q, include_archived):
+        """LIKE 兜底检索：覆盖短查询（trigram <3 字符）、FTS 无命中、以及 **DOI/ISBN 复用查重**。
+
+        `%`/`_`/`\\` 做转义（ESCAPE '\\'），避免用户输入被当成通配符。
+        """
+        pattern = "%" + (str(q or "").replace("\\", "\\\\")
+                         .replace("%", "\\%").replace("_", "\\_")) + "%"
+        return conn.execute(
+            "SELECT * FROM documents WHERE workspace_id=? AND deleted_at IS NULL"
+            " AND (title LIKE ? ESCAPE '\\' OR journal LIKE ? ESCAPE '\\'"
+            " OR authors_json LIKE ? ESCAPE '\\' OR tags_json LIKE ? ESCAPE '\\'"
+            " OR doi LIKE ? ESCAPE '\\' OR isbn LIKE ? ESCAPE '\\')"
+            " AND (? OR lifecycle_status='active') ORDER BY updated_at DESC LIMIT 200",
+            (workspace_id, pattern, pattern, pattern, pattern, pattern, pattern,
+             bool(include_archived)),
+        ).fetchall()
+
     def list_documents(self, workspace_id="", q="", read_status=None, tags=None, include_archived=False):
         with self._connect() as conn:
             if q and q.strip():
                 q = q.strip()
-                rows = conn.execute(
-                    "SELECT d.* FROM documents d JOIN documents_title_fts f ON f.rowid=d.id"
-                    " WHERE d.workspace_id=? AND d.deleted_at IS NULL AND documents_title_fts MATCH ?"
-                    " AND (? OR d.lifecycle_status='active') ORDER BY d.updated_at DESC LIMIT 200",
-                    (workspace_id, q, bool(include_archived)),
-                ).fetchall()
-                # 短查询（<3 字符）trigram 无法匹配子串 → LIKE 兜底
-                if not rows and len(q) < 3:
-                    rows = conn.execute(
-                        "SELECT * FROM documents WHERE workspace_id=? AND deleted_at IS NULL"
-                        " AND (title LIKE ? OR journal LIKE ?)"
-                        " AND (? OR lifecycle_status='active') ORDER BY updated_at DESC LIMIT 200",
-                        (workspace_id, f"%{q}%", f"%{q}%", bool(include_archived)),
-                    ).fetchall()
+                rows = self._search_documents_fts(conn, workspace_id, q, include_archived)
+                if not rows:
+                    # 兜底：短查询 / FTS 无命中 / FTS 语法错误（含 DOI 这类带标点的串）
+                    rows = self._search_documents_like(conn, workspace_id, q, include_archived)
             else:
                 sql = ("SELECT * FROM documents WHERE workspace_id=? AND deleted_at IS NULL"
                        + ("" if include_archived else " AND lifecycle_status='active'"))
@@ -352,9 +575,9 @@ class LiteratumStore:
         with self._connect() as conn:
             sql = "SELECT * FROM documents WHERE id=? AND deleted_at IS NULL"
             args = [int(doc_id)]
-            if workspace_id:
-                sql += " AND workspace_id=?"
-                args.append(workspace_id)
+            ws = _require_ws(workspace_id, "get_document")
+            sql += " AND workspace_id=?"
+            args.append(ws)
             row = conn.execute(sql, args).fetchone()
         if row is None:
             raise NotFoundError(f"document not found: {doc_id}")
@@ -370,7 +593,8 @@ class LiteratumStore:
             if row is None:
                 raise NotFoundError(f"document not found: {doc_id}")
             # 跨区写校验：传入 workspace_id 必须与资源所属区一致（默认隔离）
-            if workspace_id and row["workspace_id"] != workspace_id:
+            _ws = _require_ws(workspace_id, "document write")
+            if row["workspace_id"] != _ws:
                 raise PermissionDenied("cross-workspace document write not authorized")
             fields = {}
             for key in allowed:
@@ -403,6 +627,12 @@ class LiteratumStore:
                                    fields.get("authors", _json_loads(row["authors_json"])),
                                    fields.get("journal", row["journal"]),
                                    fields.get("tags", _json_loads(row["tags_json"])))
+            # P17：附件**变更**时自动抽正文（只补空的 full_text；失败只记日志，不影响本次写入）
+            new_attach = str(fields.get("attachment_path") or "")
+            if new_attach and new_attach != str(row["attachment_path"] or ""):
+                _auto_extract_full_text(
+                    conn, int(doc_id), new_attach,
+                    attach_dir=os.path.join(os.path.dirname(os.path.abspath(self.db_path)), "attachments"))
         return self.get_document(doc_id, workspace_id=workspace_id)
 
     def soft_delete_document(self, doc_id, workspace_id=""):
@@ -413,7 +643,8 @@ class LiteratumStore:
             if row is None:
                 raise NotFoundError(f"document not found: {doc_id}")
             # 跨区删校验：传入 workspace_id 必须与资源所属区一致（默认隔离）
-            if workspace_id and row["workspace_id"] != workspace_id:
+            _ws = _require_ws(workspace_id, "document delete")
+            if row["workspace_id"] != _ws:
                 raise PermissionDenied("cross-workspace document delete not authorized")
             cur = conn.execute(
                 "UPDATE documents SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at IS NULL",
@@ -429,7 +660,59 @@ class LiteratumStore:
     def _evidence_from_row(self, row):
         return dict(row)
 
+    def _scan_evidence_rows_by_claim(self, conn, claim, workspace_id):
+        """在已开连接上按归一化 claim 找出该 workspace 的**全部**存活行（按 id 升序）。
+
+        P9：一次扫描把「同 (claim,stance)」与「同 claim 但立场不同」两类都取出来，
+        调用方据此决定复用哪一行、以及是否报告立场分歧。
+        不建列、不加索引——claim 归一化只能在 Python 侧算（SQLite 的 lower() 只处理
+        ASCII，与 norm_claim 语义不一致）；本库 evidence 量级很小（10^2），全扫可接受。
+        """
+        target = norm_claim(claim)
+        if not target:
+            return []
+        rows = conn.execute(
+            "SELECT * FROM evidence WHERE workspace_id=? AND deleted_at IS NULL ORDER BY id",
+            (workspace_id,),
+        ).fetchall()
+        return [r for r in rows if norm_claim(r["claim"]) == target]
+
+    def _find_evidence_row_by_claim(self, conn, claim, workspace_id, stance=None):
+        """复用键 = **(norm_claim, stance)**（P9），命中且 id 最小的行；没有则 None。
+
+        stance=None 表示不限立场（仅诊断/兼容用）。**不要**在写入路径上按 claim-only 命中
+        就复用：那会把「同文本、相反立场」的证据静默吸收掉（本库已发生过：#29 contradicting
+        被并进 #20，现只在 #20 的 note 里留痕）。
+        """
+        for row in self._scan_evidence_rows_by_claim(conn, claim, workspace_id):
+            if stance is None or row["stance"] == stance:
+                return row
+        return None
+
+    def find_evidence_by_claim(self, claim, workspace_id="", stance=None):
+        """只读：`(norm_claim, stance)` 命中的既有行（dict），没有则 None。
+
+        stance 省略时按 claim 找任意立场（诊断用途，**不要**用它做复用判定）。
+        """
+        with self._connect() as conn:
+            row = self._find_evidence_row_by_claim(conn, claim, workspace_id, stance=stance)
+        return dict(row) if row is not None else None
+
     def create_evidence(self, payload):
+        """新建 evidence 行；**同 (claim, stance) 幂等复用既有行**（P5 + P9）。
+
+        复用条件：`norm_claim(claim)` 相同 **且 stance 相同** 且 `workspace_id` 相同 且未软删。
+        同文本但**立场不同 → 新建独立行**，两个立场都保留（绝不覆盖/吸收相反立场：
+        一条 evidence 的语义是 (claim, stance) 对，不是 claim 单独）。
+        命中则**不新建、不改行**，原样返回既有行，只由调用方追加 evidence_source 关联。
+
+        返回字典额外带三个**非表列**的键（HTTP 层会摘出去，不落库）：
+          reused           本轮是否复用了既有行
+          stance_requested 本次调用请求的 stance
+          stance_conflict  本 workspace 已存在**同文本、不同立场**的行（此时 reused=False，
+                           本次请求已作为独立新行落库；信号只做可见性，不拦截写入）
+        显式传 `reuse=false` 可退回旧的「每次新建」行为（逃生口，老调用不传即默认复用）。
+        """
         claim = str(payload.get("claim") or "").strip()
         if not claim:
             raise DomainError("claim is required")
@@ -437,15 +720,30 @@ class LiteratumStore:
         if stance not in VALID_STANCES:
             raise DomainError(f"invalid stance: {stance}")
         doc_id = payload.get("doc_id")
-        workspace_id = str(payload.get("workspace_id") or "")
+        workspace_id = _require_ws(payload.get("workspace_id"), "create_evidence")
+        reuse = payload.get("reuse")
+        reuse = True if reuse is None else bool(reuse)
         now = _now()
         with self._connect() as conn:
             if doc_id:
                 d = conn.execute(
-                    "SELECT id FROM documents WHERE id=? AND deleted_at IS NULL", (int(doc_id),),
+                    "SELECT id, workspace_id FROM documents WHERE id=? AND deleted_at IS NULL",
+                    (int(doc_id),),
                 ).fetchone()
                 if d is None:
                     raise NotFoundError(f"document not found: {doc_id}")
+                if str(d["workspace_id"] or "") != workspace_id:
+                    raise PermissionDenied(
+                        "cross-workspace evidence: document %s belongs to another workspace" % doc_id)
+            same_claim = self._scan_evidence_rows_by_claim(conn, claim, workspace_id)
+            same_key = next((r for r in same_claim if r["stance"] == stance), None)
+            other_stance = [r for r in same_claim if r["stance"] != stance]
+            if reuse and same_key is not None:
+                out = dict(same_key)
+                out["reused"] = True
+                out["stance_requested"] = stance
+                out["stance_conflict"] = bool(other_stance)
+                return out
             cur = conn.execute(
                 "INSERT INTO evidence (claim, stance, evidence_text, doc_id, chapter_anchor, page,"
                 " confidence, note, zh_content, created_at, updated_at, workspace_id)"
@@ -462,16 +760,20 @@ class LiteratumStore:
                 "INSERT INTO evidence_fts (rowid, claim, evidence_text) VALUES (?,?,?)",
                 (ev_id, claim, str(payload.get("evidence_text") or "")),
             )
-        return self.get_evidence(ev_id)
+        created = self.get_evidence(ev_id, workspace_id=workspace_id)
+        created["reused"] = False
+        created["stance_requested"] = stance
+        created["stance_conflict"] = bool(other_stance)
+        return created
 
     def get_evidence(self, ev_id, workspace_id=""):
         # 读隔离：传 workspace_id 则 WHERE 加 AND workspace_id=?；行不属于该区则视为 NotFound（不泄露）。
         with self._connect() as conn:
             sql = "SELECT * FROM evidence WHERE id=? AND deleted_at IS NULL"
             args = [int(ev_id)]
-            if workspace_id:
-                sql += " AND workspace_id=?"
-                args.append(workspace_id)
+            ws = _require_ws(workspace_id, "get_evidence")
+            sql += " AND workspace_id=?"
+            args.append(ws)
             row = conn.execute(sql, args).fetchone()
         if row is None:
             raise NotFoundError(f"evidence not found: {ev_id}")
@@ -487,7 +789,8 @@ class LiteratumStore:
             if row is None:
                 raise NotFoundError(f"evidence not found: {ev_id}")
             # 跨区写校验：传入 workspace_id 必须与资源所属区一致（默认隔离）
-            if workspace_id and row["workspace_id"] != workspace_id:
+            _ws = _require_ws(workspace_id, "evidence write")
+            if row["workspace_id"] != _ws:
                 raise PermissionDenied("cross-workspace evidence write not authorized")
             fields = {k: v for k, v in changes.items() if k in allowed}
             if not fields:
@@ -514,7 +817,8 @@ class LiteratumStore:
             if row is None:
                 raise NotFoundError(f"evidence not found: {ev_id}")
             # 跨区删校验：传入 workspace_id 必须与资源所属区一致（默认隔离）
-            if workspace_id and row["workspace_id"] != workspace_id:
+            _ws = _require_ws(workspace_id, "evidence delete")
+            if row["workspace_id"] != _ws:
                 raise PermissionDenied("cross-workspace evidence delete not authorized")
             cur = conn.execute(
                 "UPDATE evidence SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at IS NULL",
@@ -524,6 +828,99 @@ class LiteratumStore:
                 raise NotFoundError(f"evidence not found: {ev_id}")
             conn.execute("DELETE FROM evidence_fts WHERE rowid=?", (int(ev_id),))
         return {"deleted": True, "id": int(ev_id)}
+
+    # ------------------------------------------------- evidence ↔ knowledge 多挂接（P5）
+
+    @staticmethod
+    def _normalize_id_list(value):
+        """把「单 id / 数字字符串 / 'a,b' 逗号串 / 列表」统一成去重后的 int 列表（保序）。
+
+        P5 向后兼容：老调用传单 id（int 或 str）与传列表都能吃；非法值直接报错，
+        不静默丢弃（静默丢 id 会让"挂上了"变成假象）。
+        """
+        if value is None:
+            return []
+        if isinstance(value, (list, tuple, set)):
+            items = list(value)
+        elif isinstance(value, str):
+            items = [p for p in value.split(",")] if "," in value else [value]
+        else:
+            items = [value]
+        out = []
+        for it in items:
+            if it is None or (isinstance(it, str) and not it.strip()):
+                continue
+            try:
+                num = int(it)
+            except (TypeError, ValueError):
+                raise DomainError(f"invalid knowledge id: {it!r}")
+            if num not in out:
+                out.append(num)
+        return out
+
+    @staticmethod
+    def _link_evidence_source(conn, evidence_id, knowledge_item_id, workspace_id):
+        """幂等挂接一条 (evidence → knowledge_item)。返回 linked | already | relinked。"""
+        rows = conn.execute(
+            "SELECT id, deleted_at FROM evidence_source WHERE evidence_id=? AND knowledge_item_id=?"
+            " AND workspace_id=? ORDER BY id",
+            (int(evidence_id), int(knowledge_item_id), workspace_id),
+        ).fetchall()
+        alive = [r for r in rows if r["deleted_at"] is None]
+        if alive:
+            return "already"
+        if rows:  # 曾被软删：复活既有关联，不产生第二行
+            conn.execute("UPDATE evidence_source SET deleted_at=NULL WHERE id=?", (rows[0]["id"],))
+            return "relinked"
+        conn.execute(
+            "INSERT INTO evidence_source (evidence_id, knowledge_item_id, workspace_id, deleted_at)"
+            " VALUES (?,?,?,NULL)",
+            (int(evidence_id), int(knowledge_item_id), workspace_id),
+        )
+        return "linked"
+
+    def link_evidence_sources(self, ev_id, knowledge_ids, workspace_id=""):
+        """把**一条 evidence** 挂到**多个知识点**上（P5 的核心改造）。
+
+        * `knowledge_ids` 接受单 id / 数字字符串 / 逗号串 / 列表（老的单 id 调用照旧）。
+        * **先全量校验、后写入**：任一知识点不存在或不属于同一工作区 → 整体拒绝，
+          不会落半截数据。
+        * **幂等**：已存活的 (evidence, knowledge) 对只计入 already，不产生重复行；
+          被软删过的关联复活（relinked）。
+        * **不改 evidence 行本身**（不新建、不改 claim/stance/doc_id）。
+        返回：{"evidence_id", "knowledge_ids", "linked", "already", "relinked", "linked_count"}
+        """
+        ids = self._normalize_id_list(knowledge_ids)
+        with self._connect() as conn:
+            ev = conn.execute(
+                "SELECT * FROM evidence WHERE id=? AND deleted_at IS NULL", (int(ev_id),),
+            ).fetchone()
+            if ev is None:
+                raise NotFoundError(f"evidence not found: {ev_id}")
+            if workspace_id and ev["workspace_id"] != workspace_id:
+                raise PermissionDenied("cross-workspace evidence write not authorized")
+            ws = workspace_id or ev["workspace_id"]
+            for kid in ids:  # 校验阶段
+                k = conn.execute(
+                    "SELECT id, workspace_id FROM knowledge_items WHERE id=? AND deleted_at IS NULL",
+                    (kid,),
+                ).fetchone()
+                if k is None:
+                    raise NotFoundError(f"knowledge item not found: {kid}")
+                if ws and k["workspace_id"] != ws:
+                    raise PermissionDenied(f"cross-workspace knowledge link not authorized: {kid}")
+            linked, already, relinked = [], [], []  # 写入阶段
+            for kid in ids:
+                action = self._link_evidence_source(conn, int(ev_id), kid, ws)
+                if action == "linked":
+                    linked.append(kid)
+                elif action == "relinked":
+                    relinked.append(kid)
+                else:
+                    already.append(kid)
+        return {"evidence_id": int(ev_id), "knowledge_ids": ids, "linked": linked,
+                "already": already, "relinked": relinked,
+                "linked_count": len(linked) + len(relinked)}
 
     def claims(self, claim, workspace_id=""):
         """同一主张全部证据（support/contradict 聚合）。"""
@@ -555,26 +952,29 @@ class LiteratumStore:
         with self._connect() as conn:
             depth = 0
             if parent_id:
-                p = conn.execute("SELECT node_depth FROM categories WHERE id=? AND deleted_at IS NULL",
-                                 (int(parent_id),)).fetchone()
+                p = conn.execute(
+                    "SELECT node_depth, workspace_id FROM categories WHERE id=? AND deleted_at IS NULL",
+                    (int(parent_id),)).fetchone()
                 if not p:
                     raise DomainError("parent category not found")
+                if str(p["workspace_id"] or "") != workspace_id:
+                    raise PermissionDenied("cross-workspace category: parent belongs to another workspace")
                 depth = p["node_depth"] + 1
             cur = conn.execute(
                 "INSERT INTO categories (name, parent_id, scope, workspace_id, node_depth, order_index,"
                 " created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
                 (name, int(parent_id) if parent_id else None, scope, workspace_id, depth,
                  int(payload.get("order_index") or 0), now, now))
-        return self.get_category(cur.lastrowid)
+        return self.get_category(cur.lastrowid, workspace_id=workspace_id)
 
     def get_category(self, cid, workspace_id=""):
         # 读隔离：传 workspace_id 则 WHERE 加 AND workspace_id=?；行不属于该区则视为 NotFound（不泄露）。
         with self._connect() as conn:
             sql = "SELECT * FROM categories WHERE id=? AND deleted_at IS NULL"
             args = [int(cid)]
-            if workspace_id:
-                sql += " AND workspace_id=?"
-                args.append(workspace_id)
+            ws = _require_ws(workspace_id, "get_category")
+            sql += " AND workspace_id=?"
+            args.append(ws)
             row = conn.execute(sql, args).fetchone()
         if not row:
             raise NotFoundError(f"category not found: {cid}")
@@ -601,15 +1001,40 @@ class LiteratumStore:
             if not row:
                 raise NotFoundError(f"category not found: {cid}")
             # 跨区写校验：传入 workspace_id 必须与资源所属区一致（默认隔离）
-            if workspace_id and row["workspace_id"] != workspace_id:
+            _ws = _require_ws(workspace_id, "category write")
+            if row["workspace_id"] != _ws:
                 raise PermissionDenied("cross-workspace category write not authorized")
             if "parent_id" in changes:
                 pid = changes.get("parent_id")
-                depth = 0 if pid is None else (
-                    conn.execute("SELECT node_depth FROM categories WHERE id=? AND deleted_at IS NULL",
-                                 (int(pid),)).fetchone()["node_depth"] + 1)
+                if pid is not None:
+                    pid = int(pid)
+                    if pid == int(cid):
+                        raise DomainError("category cannot be its own parent")
+                    p = conn.execute(
+                        "SELECT node_depth, parent_id, workspace_id FROM categories"
+                        " WHERE id=? AND deleted_at IS NULL", (pid,)).fetchone()
+                    if not p:
+                        raise DomainError("parent category not found")
+                    if str(p["workspace_id"] or "") != str(row["workspace_id"] or ""):
+                        raise PermissionDenied(
+                            "cross-workspace category: parent belongs to another workspace")
+                    # 祖先环检测：从 pid 向上走，撞到 cid 即成环（有界遍历，防脏数据死循环）
+                    cur_p, hops = p["parent_id"], 0
+                    while cur_p is not None and hops < 200:
+                        if int(cur_p) == int(cid):
+                            raise DomainError("category cycle: parent is a descendant of this category")
+                        nxt = conn.execute(
+                            "SELECT parent_id FROM categories WHERE id=? AND deleted_at IS NULL",
+                            (int(cur_p),)).fetchone()
+                        if not nxt:
+                            break
+                        cur_p = nxt["parent_id"]
+                        hops += 1
+                    depth = p["node_depth"] + 1
+                else:
+                    depth = 0
                 conn.execute("UPDATE categories SET parent_id=?, node_depth=?, updated_at=? WHERE id=?",
-                             (int(pid) if pid else None, depth, _now(), int(cid)))
+                             (pid, depth, _now(), int(cid)))
             fields = {k: v for k, v in changes.items() if k in ("name", "order_index")}
             if fields:
                 sets = [f"{k}=?" for k in fields] + ["updated_at=?"]
@@ -623,7 +1048,8 @@ class LiteratumStore:
             if not row:
                 raise NotFoundError(f"category not found: {cid}")
             # 跨区删校验：传入 workspace_id 必须与资源所属区一致（默认隔离）
-            if workspace_id and row["workspace_id"] != workspace_id:
+            _ws = _require_ws(workspace_id, "category delete")
+            if row["workspace_id"] != _ws:
                 raise PermissionDenied("cross-workspace category delete not authorized")
             cur = conn.execute("UPDATE categories SET deleted_at=? WHERE id=? AND deleted_at IS NULL",
                                (_now(), int(cid)))
@@ -683,6 +1109,64 @@ class LiteratumStore:
             rows = conn.execute(f"SELECT * FROM knowledge_items WHERE id IN ({ph}) AND deleted_at IS NULL ORDER BY node_depth,node_order", kid_ids).fetchall()
         return [dict(r) for r in rows]
 
+    # ------------------------------------------------------------ libraries（P23 热载）
+    def library_catalog(self, conn=None):
+        """库列表 `[{code, display_name, color, sort_order}]` —— **事实源 = DB 的 libraries 表**。
+
+        热载：按 `PRAGMA data_version` 判缓存失效（其它连接提交任何改动都会变），
+        因此往 `libraries` 表插一行后**不需要重启服务**即生效。
+        老库（还没有 libraries 表）→ 回退 `LIBRARY_SEED`，不报错。
+        """
+        if conn is not None:
+            return self._library_catalog_on(conn)
+        with self._connect() as own:
+            return self._library_catalog_on(own)
+
+    def _library_catalog_on(self, conn):
+        if not table_columns(conn, "libraries"):
+            return [dict(item) for item in LIBRARY_SEED]   # 老库兜底
+        key = os.path.abspath(self.db_path)
+        sig = _db_signature(self.db_path)
+        cache = _LIBRARY_CACHE.get(key)
+        if cache is not None and cache["sig"] == sig:
+            return [dict(item) for item in cache["catalog"]]
+        rows = [dict(r) for r in conn.execute(
+            "SELECT code, display_name, color, sort_order FROM libraries"
+            " ORDER BY sort_order, code").fetchall()]
+        if not rows:
+            rows = [dict(item) for item in LIBRARY_SEED]
+        _LIBRARY_CACHE[key] = {"sig": sig, "catalog": rows}
+        return [dict(item) for item in rows]
+
+    def library_codes(self, conn=None):
+        """当前允许的库码元组（热载；写路径的校验就用它）。"""
+        return tuple(item["code"] for item in self.library_catalog(conn))
+
+    def upsert_library(self, code, display_name="", color="", sort_order=0):
+        """加/改一个库 —— **数据操作**：不改代码、不跑迁移、不重启。
+
+        返回 `(catalog_item, created)`。库码要求 `^[a-z][a-z0-9_]{1,31}$`（库内存英文码）。
+        `bias` 行允许改显示名/配色，但 DB 触发器禁止删行/改码（保护既有语义）。
+        """
+        code = str(code or "").strip().lower()
+        if not LIBRARY_CODE_RE.match(code):
+            raise DomainError(
+                "invalid library code: %r（要求 ^[a-z][a-z0-9_]{1,31}$，库内存英文码）" % code)
+        with self._connect() as conn:
+            if not table_columns(conn, "libraries"):
+                raise DomainError(
+                    "libraries table is missing —— 先跑迁移 migrations/*_libraries_table.py")
+            exists = conn.execute("SELECT code FROM libraries WHERE code=?", (code,)).fetchone() is not None
+            conn.execute(
+                "INSERT INTO libraries (code, display_name, color, sort_order, created_at)"
+                " VALUES (?,?,?,?,?)"
+                " ON CONFLICT(code) DO UPDATE SET display_name=excluded.display_name,"
+                " color=excluded.color, sort_order=excluded.sort_order",
+                (code, str(display_name or ""), str(color or ""), int(sort_order or 0), _now()))
+        invalidate_library_cache(self.db_path)   # 同连接提交 data_version 不变 ⇒ 显式失效
+        item = next((x for x in self.library_catalog() if x["code"] == code), None)
+        return item, (not exists)
+
     # ------------------------------------------------------------ knowledge
     def create_knowledge_item(self, payload):
         concept = str(payload.get("concept") or "").strip()
@@ -690,8 +1174,6 @@ class LiteratumStore:
             raise DomainError("concept is required")
         workspace_id = str(payload.get("workspace_id") or "")
         library = str(payload.get("library") or "runtime")
-        if library not in ("bias", "core", "eco", "project", "runtime"):
-            raise DomainError(f"invalid library: {library}")
         archived = int(bool(payload.get("archived")))
         if archived and library == "bias":
             raise DomainError("bias library cannot be archived")
@@ -712,6 +1194,10 @@ class LiteratumStore:
             node_depth = _p["node_depth"] + 1
         now = _now()
         with self._connect() as conn:
+            # P23：白名单是**运行期热载**的（DB libraries 表），与 DB 触发器同源；
+            # 放在已开连接里判断，不额外开连接、不增加 N+1。
+            if library not in self.library_codes(conn):
+                raise DomainError(f"invalid library: {library}")
             cur = conn.execute(
                 "INSERT INTO knowledge_items (concept, summary, notes, library, archived,"
                 " source_memory_id, parent_id, node_depth, node_kind, category_id, node_order,"
@@ -731,19 +1217,15 @@ class LiteratumStore:
             relations = payload.get("relations") or []
             for rel in relations:
                 self._add_relation(conn, kid, rel, workspace_id, now)
-            # sources: [evidence.id...]
-            for eid in (payload.get("sources") or []):
-                conn.execute(
-                    "INSERT INTO evidence_source (evidence_id, knowledge_item_id, workspace_id, deleted_at)"
-                    " VALUES (?,?,?,NULL)",
-                    (int(eid), kid, workspace_id),
-                )
+            # sources: [evidence.id...]（P5：单 id / 列表都能吃；幂等，不产生重复 evidence_source 行）
+            for eid in self._normalize_id_list(payload.get("sources")):
+                self._link_evidence_source(conn, eid, kid, workspace_id)
         # 向量化入库（v1.1 第 1 步：knowledge → jina 768 维 → literature 自有 FAISS）
         try:
             self._vectorize_knowledge([kid])
         except Exception:
             pass  # 向量失败不阻断入库（可后续 rebuild 补）
-        return self.get_knowledge_item(kid)
+        return self.get_knowledge_item(kid, workspace_id=workspace_id)
 
     def _vectorize_knowledge(self, kid_ids):
         """为指定 knowledge_items 生成向量并写入 literature 知识 FAISS（去重幂等）。"""
@@ -949,13 +1431,13 @@ class LiteratumStore:
     def search_knowledge(self, query, k=10, workspace_id="", library=None):
         """语义检索 knowledge_items：知识向量 top-k + FTS RRF 融合（v1.1 第 3 步）。"""
         import literature_vectors as V
-        vec_hits = V.search(query, k=k)
+        vec_hits = V.search(query, k=max(k * 3, k + 10))
         fts_ids = []
         with self._connect() as conn:
             try:
                 fts_rows = conn.execute(
                     "SELECT rowid FROM knowledge_fts WHERE knowledge_fts MATCH ? LIMIT ?",
-                    (query, k * 2),
+                    (query, k * 4),
                 ).fetchall()
                 fts_ids = [r["rowid"] for r in fts_rows]
             except Exception:
@@ -966,11 +1448,19 @@ class LiteratumStore:
             scores[hid] = scores.get(hid, 0) + 1.0 / (RRF_K + rank + 1)
         for rank, fid in enumerate(fts_ids):
             scores[fid] = scores.get(fid, 0) + 1.0 / (RRF_K + rank + 1)
-        ranked = sorted(scores.items(), key=lambda x: -x[1])[:k]
+        ranked = sorted(scores.items(), key=lambda x: -x[1])
         result_ids = [rid for rid, _ in ranked]
         if not result_ids:
             return []
         with self._connect() as conn:
+            placeholders = ",".join("?" * len(result_ids))
+            # 冷处理：archived=1 的知识一律不进入检索结果（先过滤，再截断到 k）
+            active_ids = {r["id"] for r in conn.execute(
+                "SELECT id FROM knowledge_items WHERE deleted_at IS NULL AND archived=0 AND id IN ("
+                + placeholders + ")", result_ids).fetchall()}
+            result_ids = [rid for rid in result_ids if rid in active_ids][:k]
+            if not result_ids:
+                return []
             placeholders = ",".join("?" * len(result_ids))
             sql = "SELECT * FROM knowledge_items WHERE deleted_at IS NULL AND id IN (" + placeholders + ")"
             args = list(result_ids)
@@ -991,19 +1481,45 @@ class LiteratumStore:
         return results
 
     def _add_relation(self, conn, owner_id, rel, workspace_id, now):
+        """写入一条知识关系边（P2：受控词表 + 元数据补齐）。
+
+        签名保持与旧版一致：(conn, owner_id, rel, workspace_id, now)；
+        rel = {source, target, relation, confidence?, provenance?, directed?}。
+
+        词表（支持/反驳/细化/依赖/替代/同义，见 literature_relation_vocab.py 与
+        RELATION_VOCAB.md）：词表内的视为「断言」→ directed=1；词表外的（如「相关」）
+        仍然允许写入（向后兼容，不拒绝）→ directed=0；两者 provenance 缺省皆为
+        'extracted'，confidence 取 payload 传入值、缺省 0.6。
+        库未迁移（缺元数据列）时退化为旧的 5 列写入，不报错。
+        """
         source = rel.get("source")
         target = rel.get("target")
-        relation = str(rel.get("relation") or "")
+        meta = relation_vocab.relation_metadata(
+            rel.get("relation"),
+            confidence=rel.get("confidence"),
+            provenance=rel.get("provenance"),
+            directed=rel.get("directed"),
+        )
         # 支持 id 对 或 概念名（concept 引用解析为 id）
         source_id = self._resolve_knowledge_ref(conn, owner_id, source, workspace_id)
         target_id = self._resolve_knowledge_ref(conn, owner_id, target, workspace_id)
         if source_id is None or target_id is None:
             raise DomainError("relation source/target must reference existing knowledge items")
-        conn.execute(
-            "INSERT INTO knowledge_relations (source_id, target_id, relation, workspace_id, updated_at)"
-            " VALUES (?,?,?,?,?)",
-            (source_id, target_id, relation, workspace_id, now),
-        )
+        cols = table_columns(conn, "knowledge_relations")
+        if {"provenance", "confidence", "directed"} <= cols:
+            conn.execute(
+                "INSERT INTO knowledge_relations (source_id, target_id, relation, workspace_id,"
+                " provenance, confidence, directed, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?)",
+                (source_id, target_id, meta["relation"], workspace_id,
+                 meta["provenance"], meta["confidence"], meta["directed"], now),
+            )
+        else:  # 未迁移的库：退回旧行为（边仍写入，仅无元数据列可写）
+            conn.execute(
+                "INSERT INTO knowledge_relations (source_id, target_id, relation, workspace_id, updated_at)"
+                " VALUES (?,?,?,?,?)",
+                (source_id, target_id, meta["relation"], workspace_id, now),
+            )
 
     def _resolve_knowledge_ref(self, conn, owner_id, ref, workspace_id):
         """ref 为数字 → 直接 id；否则按 concept 名查找。返回 id 或 None。"""
@@ -1031,15 +1547,19 @@ class LiteratumStore:
         with self._connect() as conn:
             sql = "SELECT * FROM knowledge_items WHERE id=? AND deleted_at IS NULL"
             args = [int(kid)]
-            if workspace_id:
-                sql += " AND workspace_id=?"
-                args.append(workspace_id)
+            ws = _require_ws(workspace_id, "get_knowledge_item")
+            sql += " AND workspace_id=?"
+            args.append(ws)
             row = conn.execute(sql, args).fetchone()
             if row is None:
                 raise NotFoundError(f"knowledge item not found: {kid}")
+            # 关系边：P0 迁移后带 provenance/confidence/directed（未迁移的库自动降级）
+            rel_cols = table_columns(conn, "knowledge_relations")
+            rel_sel = "source_id, target_id, relation" + "".join(
+                ", %s" % c for c in ("provenance", "confidence", "directed") if c in rel_cols)
             rels = conn.execute(
-                "SELECT source_id, target_id, relation FROM knowledge_relations"
-                " WHERE (source_id=? OR target_id=?) AND deleted_at IS NULL",
+                "SELECT %s FROM knowledge_relations"
+                " WHERE (source_id=? OR target_id=?) AND deleted_at IS NULL" % rel_sel,
                 (int(kid), int(kid)),
             ).fetchall()
             srcs = conn.execute(
@@ -1052,14 +1572,67 @@ class LiteratumStore:
             }
         d = dict(row)
         d["relations"] = [
-            {"source": concept_map.get(r["source_id"], r["source_id"]),
-             "target": concept_map.get(r["target_id"], r["target_id"]),
-             "source_id": r["source_id"], "target_id": r["target_id"],
-             "relation": r["relation"]}
+            dict(
+                {"source": concept_map.get(r["source_id"], r["source_id"]),
+                 "target": concept_map.get(r["target_id"], r["target_id"]),
+                 "source_id": r["source_id"], "target_id": r["target_id"],
+                 "relation": r["relation"]},
+                **{c: r[c] for c in r.keys() if c in ("provenance", "confidence", "directed")},
+            )
             for r in rels
         ]
         d["sources"] = [s["evidence_id"] for s in srcs]
+        # P18：`evidence_ids` 是 `sources` 的等价别名（既有 `sources` 一字未动）。
+        # 插件预览栏历史上按 `evidence_ids` 找过这个字段，故两个名字都暴露，避免集成歧义。
+        d["evidence_ids"] = list(d["sources"])
         return d
+
+    def list_evidence_for_knowledge(self, kid, workspace_id="", limit=None, max_text_chars=None):
+        """按知识点列出关联的**未软删** evidence（P18，只读，供插件预览栏逐条展示）。
+
+        · 可见性口径与 graph() **完全一致**：节点需 deleted_at IS NULL；传 workspace_id 时
+          条件为 `(workspace_id=? OR library='bias')`（bias 全局豁免）。不可见 → NotFoundError，
+          沿用既有「不泄露」口径（不区分「不存在」与「跨区」）。
+        · 关联走 evidence_source（未软删）join evidence（未软删）；**不对 evidence 再做 workspace
+          过滤** —— 否则条数会与 graph() 返回的 ev_support/ev_context/ev_contradict 对不上。
+        · 一次 _connect() 两条 SQL（可见性校验 + 列表），无 N+1。
+        · limit>0 截断条数；max_text_chars>0 截断 evidence_text，并给
+          evidence_text_length（原长）/ evidence_text_truncated（是否截断）便于前端提示。
+
+        返回 list[dict]：id / claim / evidence_text / stance / confidence / chapter_anchor /
+        page / doc_id / note / created_at / updated_at（+ 两个截断元数据字段）。
+        """
+        kid = int(kid)
+        with self._connect() as conn:
+            vis_sql = "SELECT id FROM knowledge_items WHERE id=? AND deleted_at IS NULL"
+            vis_args = [kid]
+            if workspace_id:
+                vis_sql += " AND (workspace_id=? OR library='bias')"
+                vis_args.append(workspace_id)
+            if conn.execute(vis_sql, vis_args).fetchone() is None:
+                raise NotFoundError(f"knowledge item not found: {kid}")
+            ev_sql = ("SELECT e.id, e.claim, e.evidence_text, e.stance, e.confidence,"
+                      " e.chapter_anchor, e.page, e.doc_id, e.note, e.created_at, e.updated_at"
+                      " FROM evidence_source es JOIN evidence e ON e.id=es.evidence_id"
+                      " WHERE es.knowledge_item_id=? AND es.deleted_at IS NULL AND e.deleted_at IS NULL"
+                      " ORDER BY e.id")
+            ev_args = [kid]
+            if limit is not None and int(limit) > 0:
+                ev_sql += " LIMIT ?"
+                ev_args.append(int(limit))
+            rows = conn.execute(ev_sql, ev_args).fetchall()
+        items = []
+        for row in rows:
+            d = dict(row)
+            text = d.get("evidence_text") or ""
+            d["evidence_text_length"] = len(text)
+            if max_text_chars is not None and int(max_text_chars) > 0 and len(text) > int(max_text_chars):
+                d["evidence_text"] = text[:int(max_text_chars)]
+                d["evidence_text_truncated"] = True
+            else:
+                d["evidence_text_truncated"] = False
+            items.append(d)
+        return items
 
     def update_knowledge_item(self, kid, changes, workspace_id=""):
         allowed = ("concept", "summary", "notes", "annotation", "use_count", "rating")
@@ -1070,7 +1643,8 @@ class LiteratumStore:
             if row is None:
                 raise NotFoundError(f"knowledge item not found: {kid}")
             # 跨区写校验：传入 workspace_id 必须与资源所属区一致（默认隔离）
-            if workspace_id and row["workspace_id"] != workspace_id:
+            _ws = _require_ws(workspace_id, "knowledge write")
+            if row["workspace_id"] != _ws:
                 raise PermissionDenied("cross-workspace knowledge write not authorized")
             fields = {k: v for k, v in changes.items() if k in allowed}
             workspace_id = row["workspace_id"]
@@ -1128,7 +1702,8 @@ class LiteratumStore:
             if row is None:
                 raise NotFoundError(f"knowledge item not found: {kid}")
             # 跨区删校验：传入 workspace_id 必须与资源所属区一致（默认隔离）
-            if workspace_id and row["workspace_id"] != workspace_id:
+            _ws = _require_ws(workspace_id, "knowledge delete")
+            if row["workspace_id"] != _ws:
                 raise PermissionDenied("cross-workspace knowledge delete not authorized")
             cur = conn.execute(
                 "UPDATE knowledge_items SET deleted_at=?, updated_at=? WHERE id=? AND deleted_at IS NULL",
@@ -1143,9 +1718,15 @@ class LiteratumStore:
 
     def graph(self, workspace_id="", library=None):
         """概念网络：nodes = knowledge_items, edges = knowledge_relations（workspace/library 过滤，library 可选）。
-        bias 全局：节点查询豁免 ws（任意工作区 node 恒含全部 bias）。"""
+        bias 全局：节点查询豁免 ws（任意工作区 node 恒含全部 bias）。
+
+        P13：节点额外返回价值原料 summary/use_count/rating + 证据立场计数
+        ev_support/ev_context/ev_contradict（**只增键**，既有键名与语义不变）。
+        仍是同一次 _connect() 里的三条只读 SQL（节点 / 聚合立场计数 / 边），无 N+1。
+        """
         with self._connect() as conn:
-            node_sql = "SELECT id, concept, library FROM knowledge_items WHERE deleted_at IS NULL"
+            node_sql = ("SELECT id, concept, library, summary, use_count, rating"
+                        " FROM knowledge_items WHERE deleted_at IS NULL")
             node_args = []
             if workspace_id:
                 node_sql += " AND (workspace_id=? OR library='bias')"
@@ -1156,7 +1737,28 @@ class LiteratumStore:
             node_sql += " ORDER BY id"
             nodes = conn.execute(node_sql, node_args).fetchall()
             node_ids = {n["id"] for n in nodes}
-            edge_sql = ("SELECT r.source_id, r.target_id, r.relation,"
+            # P13：证据立场计数（第三条 SQL，一次 GROUP BY 聚合；口径与上面的节点过滤完全一致）
+            ev_counts = {}
+            ev_sql = ("SELECT es.knowledge_item_id AS kid, e.stance AS stance, COUNT(*) AS n"
+                      " FROM evidence_source es"
+                      " JOIN evidence e ON e.id=es.evidence_id AND e.deleted_at IS NULL"
+                      " JOIN knowledge_items ki ON ki.id=es.knowledge_item_id"
+                      " WHERE es.deleted_at IS NULL AND ki.deleted_at IS NULL")
+            ev_args = []
+            if workspace_id:
+                ev_sql += " AND (ki.workspace_id=? OR ki.library='bias')"
+                ev_args.append(workspace_id)
+            if library:
+                ev_sql += " AND ki.library=?"
+                ev_args.append(library)
+            ev_sql += " GROUP BY es.knowledge_item_id, e.stance"
+            for row in conn.execute(ev_sql, ev_args).fetchall():
+                ev_counts.setdefault(row["kid"], {})[str(row["stance"] or "").strip().lower()] = int(row["n"])
+            # 边元数据（P0 迁移后可用；未迁移的库自动降级为不返回这三列）
+            edge_cols = table_columns(conn, "knowledge_relations")
+            edge_meta = "".join(", r.%s" % c for c in ("provenance", "confidence", "directed")
+                                if c in edge_cols)
+            edge_sql = ("SELECT r.source_id, r.target_id, r.relation" + edge_meta + ","
                         " s.concept AS source_concept, t.concept AS target_concept"
                         " FROM knowledge_relations r"
                         " JOIN knowledge_items s ON s.id=r.source_id AND s.deleted_at IS NULL"
@@ -1179,11 +1781,21 @@ class LiteratumStore:
             edge_sql += ") ORDER BY r.id"
             edges = conn.execute(edge_sql, edge_args).fetchall()
         return {
-            "nodes": [dict(n) for n in nodes],
+            "nodes": [
+                # P13：在既有 3 键（id/concept/library）之上追加价值原料键，老键原样保留
+                dict(n,
+                     ev_support=int(ev_counts.get(n["id"], {}).get("supporting", 0)),
+                     ev_context=int(ev_counts.get(n["id"], {}).get("contextual", 0)),
+                     ev_contradict=int(ev_counts.get(n["id"], {}).get("contradicting", 0)))
+                for n in nodes
+            ],
             "edges": [
-                {"source": e["source_id"], "target": e["target_id"],
-                 "source_concept": e["source_concept"], "target_concept": e["target_concept"],
-                 "relation": e["relation"]}
+                dict(
+                    {"source": e["source_id"], "target": e["target_id"],
+                     "source_concept": e["source_concept"], "target_concept": e["target_concept"],
+                     "relation": e["relation"]},
+                    **{c: e[c] for c in e.keys() if c in ("provenance", "confidence", "directed")},
+                )
                 for e in edges
             ],
         }

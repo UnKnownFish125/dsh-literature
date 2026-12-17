@@ -172,7 +172,7 @@ export function apply(ctx) {
       const attachmentPath = up.attachment_path || up.path
       const attachmentSha = up.attachment_sha256 || up.sha256
       if (!attachmentPath) throw new Error('上传成功但响应缺少 attachment_path')
-      const updated = await api(`/documents/${encodeURIComponent(args.document_id)}`, {
+      const updated = await api(`/documents/${encodeURIComponent(args.document_id)}?workspace_id=${encodeURIComponent(ws)}`, {
         method: 'PATCH',
         body: { attachment_path: attachmentPath, attachment_sha256: attachmentSha, workspace_id: ws },
       })
@@ -194,7 +194,8 @@ export function apply(ctx) {
     async execute(args) {
       const ws = needWs(args)
       const body = { ...(args.patch || {}), workspace_id: ws }
-      const updated = await api(`/documents/${encodeURIComponent(args.document_id)}`, { method: 'PATCH', body })
+      // 服务端 PATCH 路由从 query 取 workspace_id（body 里那份只是兼容兜底）
+      const updated = await api(`/documents/${encodeURIComponent(args.document_id)}?workspace_id=${encodeURIComponent(ws)}`, { method: 'PATCH', body })
       return { ok: true, document_id: args.document_id, workspace_id: ws, document: updated.document }
     },
   })))

@@ -156,6 +156,16 @@ def _read_token(path):
         return ""
 
 
+def _ws_of(handler, qs, body):
+    """取 workspace_id：query 优先，body 兜底（只把 ws 放 body 的老调用方仍可用）。"""
+    ws = (qs.get("workspace_id", [""])[0] or "").strip()
+    if ws:
+        return ws
+    if isinstance(body, dict):
+        return str(body.get("workspace_id") or "").strip()
+    return ""
+
+
 def _libraries_payload(store):
     """P23：GET /v1/literature/libraries 的响应装配（只读）。
 
@@ -394,10 +404,16 @@ class Handler(BaseHTTPRequestHandler):
                 core.sort(key=lambda m: float(m.get("importance") or 0), reverse=True)
                 return self._send(200, {"contracts": core[:k], "count": len(core)})
             if len(parts) == 4 and parts[:3] == ["v1", "literature", "kb"] and parts[3] == "graph":
-                st, data = UP.upstream("GET", "/v1/graph/memories")
+                # 上游 /v1/graph/memories 必须带 entity（不带就回空图）——此前没透传 → kb_graph 恒空
+                entity = (qs.get("entity", [""])[0] or "").strip()
+                path = "/v1/graph/memories"
+                if entity:
+                    path += "?entity=" + urllib.parse.quote(entity)
+                st, data = UP.upstream("GET", path)
                 if st != 200:
                     return self._send(503 if st == 503 else st, data)
-                return self._send(200, {"graph": data})
+                return self._send(200, {"graph": data, "entity": entity,
+                                        "hint": "" if entity else "传 entity 才能取到该实体的记忆关联"})
 
             store = get_store()
             if len(parts) == 3 and parts[:2] == ["v1", "literature"] and parts[2] == "config-schema":
@@ -666,16 +682,16 @@ class Handler(BaseHTTPRequestHandler):
             body = self._read_body()
             if len(parts) == 4 and parts[:3] == ["v1", "literature", "categories"]:
                 return self._v2_call(lambda: self._send(200, {"category": store.update_category(
-                    int(parts[3]), body, workspace_id=qs.get("workspace_id", [""])[0])}))
+                    int(parts[3]), body, workspace_id=_ws_of(self, qs, body))}))
             if len(parts) == 4 and parts[:3] == ["v1", "literature", "documents"]:
                 return self._v2_call(lambda: self._send(200, {"document": store.update_document(
-                    int(parts[3]), body, workspace_id=qs.get("workspace_id", [""])[0])}))
+                    int(parts[3]), body, workspace_id=_ws_of(self, qs, body))}))
             if len(parts) == 4 and parts[:3] == ["v1", "literature", "evidence"]:
                 return self._v2_call(lambda: self._send(200, {"evidence": store.update_evidence(
-                    int(parts[3]), body, workspace_id=qs.get("workspace_id", [""])[0])}))
+                    int(parts[3]), body, workspace_id=_ws_of(self, qs, body))}))
             if len(parts) == 4 and parts[:3] == ["v1", "literature", "knowledge"]:
                 return self._v2_call(lambda: self._send(200, {"knowledge": store.update_knowledge_item(
-                    int(parts[3]), body, workspace_id=qs.get("workspace_id", [""])[0])}))
+                    int(parts[3]), body, workspace_id=_ws_of(self, qs, body))}))
             return self._send(404, {"error": "not found"})
         except Exception as exc:
             return self._handle_error(exc)

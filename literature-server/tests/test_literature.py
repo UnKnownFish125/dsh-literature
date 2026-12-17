@@ -205,6 +205,60 @@ class LiteratumHttpTest(unittest.TestCase):
         self.assertIn(self.raw_status("/v1/literature/attachments/..%2F..%2Fetc%2Fpasswd?t=x"), (403, 404))
 
 
+    # ── PATCH 的 workspace_id 兜底（2026-12 全功能校验发现：插件把 ws 放 body，服务端只读 query）──
+    def test_patch_accepts_workspace_id_in_body(self):
+        s, r = self.req("POST", "/v1/literature/documents", {"title": "体ws", "workspace_id": "w1"})
+        doc_id = r["document"]["id"]
+        # 只把 ws 放 body（老插件写法）→ 兜底应生效
+        s, r = self.req("PATCH", f"/v1/literature/documents/{doc_id}",
+                        {"workspace_id": "w1", "read_status": "reading"})
+        self.assertEqual(200, s)
+        self.assertEqual("reading", r["document"]["read_status"])
+
+    def test_patch_empty_workspace_rejected(self):
+        # 空 ws 仍然拒绝（fail-closed 不能被兜底破坏）
+        s, r = self.req("POST", "/v1/literature/documents", {"title": "空ws", "workspace_id": "w1"})
+        doc_id = r["document"]["id"]
+        s, r = self.req("PATCH", f"/v1/literature/documents/{doc_id}", {"read_status": "reading"})
+        self.assertEqual(400, s)
+
+    def test_patch_query_workspace_id_still_preferred(self):
+        s, r = self.req("POST", "/v1/literature/documents", {"title": "queryws", "workspace_id": "w1"})
+        doc_id = r["document"]["id"]
+        s, r = self.req("PATCH", f"/v1/literature/documents/{doc_id}?workspace_id=w1",
+                        {"workspace_id": "w2", "read_status": "reading"})
+        self.assertEqual(200, s)     # query 优先，w2 只是 body 里的多余字段
+
+    # ── kb/graph 必须透传 entity（上游不带 entity 直接回空图）──
+    def test_kb_graph_passes_entity_to_upstream(self):
+        seen = {}
+        orig = S.UP.upstream
+
+        def fake(method, path, body=None):
+            seen["path"] = path
+            return 200, {"entity": "MAX", "memories": [{"id": 1}]}
+        S.UP.upstream = fake
+        try:
+            s, r = self.req("GET", "/v1/literature/kb/graph?workspace_id=w1&entity="
+                            + urllib.parse.quote("MAX"))
+        finally:
+            S.UP.upstream = orig
+        self.assertEqual(200, s)
+        self.assertIn("entity=", seen.get("path", ""))
+        self.assertEqual("MAX", r.get("entity"))
+        self.assertEqual([{"id": 1}], r["graph"]["memories"])
+
+    def test_kb_graph_without_entity_returns_hint(self):
+        orig = S.UP.upstream
+        S.UP.upstream = lambda m, p, body=None: (200, {"entity": "", "memories": []})
+        try:
+            s, r = self.req("GET", "/v1/literature/kb/graph?workspace_id=w1")
+        finally:
+            S.UP.upstream = orig
+        self.assertEqual(200, s)
+        self.assertIn("entity", (r.get("hint") or "").lower())
+
+
 class P0WorkspaceIsolationTest(unittest.TestCase):
     """astra 审核 P0②：默认隔离 + workspace 旁路修复。"""
     def setUp(self):

@@ -202,9 +202,14 @@ export function apply(ctx) {
 
   ctx.effect(() => ctx.tools.register(defineTool({
     name: 'kb_graph',
-    description: 'Fetch the knowledge graph.',
+    description: [
+      'Fetch the knowledge graph for ONE entity (name or keyword) from the memory store.',
+      'The upstream graph endpoint requires `entity`; without it you only get an empty graph.',
+      'Pick the entity from kb_query / kb_browse results (a concept or a name that appears in it).',
+    ].join(' '),
     parameters: {
       workspace_id: WS_PARAM,
+      entity: { type: 'string', description: 'Entity name/keyword to center the graph on (required for non-empty results).' },
       library: { type: 'string', description: 'Optional single library.', default: '' },
     },
     output: { schema: outSchema, render: (args, value) => textRender(value) },
@@ -213,8 +218,10 @@ export function apply(ctx) {
       const q = []
       if (args.workspace_id) q.push(`workspace_id=${encodeURIComponent(args.workspace_id)}`)
       if (args.library) q.push(`library=${encodeURIComponent(args.library)}`)
+      if (args.entity) q.push(`entity=${encodeURIComponent(args.entity)}`)
       const data = await api(`/kb/graph${q.length ? '?' + q.join('&') : ''}`)
-      return { ok: true, graph: data.graph }
+      return { ok: true, graph: data.graph, entity: data.entity || args.entity || '',
+               hint: data.hint || (args.entity ? '' : '未传 entity，上游返回空图；请传 entity') }
     },
   })))
 }
